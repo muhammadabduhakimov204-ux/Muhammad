@@ -1,3 +1,5 @@
+import { saqlaAriza } from "../db.js";
+
 const ALLOWED_SERVICES = new Set([
   "Buxgalteriya hisobini yuritish",
   "Soliq hisobotlari va maslahat",
@@ -64,16 +66,6 @@ export default async function handler(req, res) {
     return sendJson(res, 405, { ok: false, error: "Faqat POST so'rovi qabul qilinadi." });
   }
 
-  const botToken = process.env.BOT_TOKEN;
-  const chatId = process.env.CHAT_ID;
-
-  if (!botToken || !chatId) {
-    return sendJson(res, 500, {
-      ok: false,
-      error: "Server sozlamalarida BOT_TOKEN yoki CHAT_ID topilmadi.",
-    });
-  }
-
   let body;
   try {
     body = await readJsonBody(req);
@@ -133,8 +125,32 @@ export default async function handler(req, res) {
     });
   }
 
+  let arizaId;
+  try {
+    arizaId = saqlaAriza({ ism, telefon, xizmat, izoh });
+  } catch (err) {
+    console.error("Bazaga yozishda xatolik:", err);
+    return sendJson(res, 500, {
+      ok: false,
+      error: "Arizani bazaga saqlashda xatolik yuz berdi.",
+    });
+  }
+
+  const botToken = process.env.BOT_TOKEN;
+  const chatId = process.env.CHAT_ID;
+
+  if (!botToken || !chatId) {
+    console.warn("BOT_TOKEN yoki CHAT_ID topilmadi, ariza faqat bazaga saqlandi:", arizaId);
+    return sendJson(res, 200, {
+      ok: true,
+      id: arizaId,
+      telegram: false,
+      message: "Arizangiz qabul qilindi va saqlandi!",
+    });
+  }
+
   const messageLines = [
-    "<b>Yangi ariza</b>",
+    `<b>Yangi ariza #${arizaId}</b>`,
     "",
     `<b>Ism:</b> ${escapeHtml(ism)}`,
     `<b>Telefon:</b> ${escapeHtml(telefon)}`,
@@ -160,20 +176,28 @@ export default async function handler(req, res) {
     const tgResult = await tgResponse.json().catch(() => null);
 
     if (!tgResponse.ok || !tgResult?.ok) {
-      return sendJson(res, 502, {
-        ok: false,
-        error: "Telegram'ga xabar yuborishda xatolik yuz berdi.",
+      console.error("Telegram xatosi (ariza saqlangan):", arizaId, tgResult);
+      return sendJson(res, 200, {
+        ok: true,
+        id: arizaId,
+        telegram: false,
+        message: "Arizangiz qabul qilindi va saqlandi!",
       });
     }
 
     return sendJson(res, 200, {
       ok: true,
+      id: arizaId,
+      telegram: true,
       message: "Arizangiz muvaffaqiyatli yuborildi!",
     });
-  } catch {
-    return sendJson(res, 502, {
-      ok: false,
-      error: "Telegram serveriga ulanib bo'lmadi. Keyinroq urinib ko'ring.",
+  } catch (err) {
+    console.error("Telegram ulanish xatosi (ariza saqlangan):", arizaId, err);
+    return sendJson(res, 200, {
+      ok: true,
+      id: arizaId,
+      telegram: false,
+      message: "Arizangiz qabul qilindi va saqlandi!",
     });
   } finally {
     clearTimeout(timeoutId);
