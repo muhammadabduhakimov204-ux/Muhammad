@@ -1,55 +1,21 @@
-import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
-import arizaHandler from "./api/ariza.js";
 import {
   ALLOWED_HOLATLAR,
   olArizalar,
   olHolatHisobi,
   yangilaArizaHolati,
   ochirAriza,
-} from "./db.js";
+} from "../db.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-
-function loadEnvFile(envPath) {
-  if (!fs.existsSync(envPath)) return;
-
-  const content = fs.readFileSync(envPath, "utf8");
-  for (const rawLine of content.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#")) continue;
-
-    const eqIndex = line.indexOf("=");
-    if (eqIndex === -1) continue;
-
-    const key = line.slice(0, eqIndex).trim();
-    let value = line.slice(eqIndex + 1).trim();
-
-    if (
-      (value.startsWith('"') && value.endsWith('"')) ||
-      (value.startsWith("'") && value.endsWith("'"))
-    ) {
-      value = value.slice(1, -1);
-    }
-
-    if (key && !(key in process.env)) {
-      process.env[key] = value;
-    }
-  }
-}
-
-loadEnvFile(path.join(__dirname, ".env"));
-
-const PORT = Number(process.env.PORT) || 3000;
-const INDEX_PATH = path.join(__dirname, "index.html");
-const ADMIN_PATH = path.join(__dirname, "admin.html");
+const ADMIN_HTML_PATH = path.resolve(__dirname, "..", "admin.html");
 const ADMIN_USER = "admin";
 const ADMIN_COOKIE_NAME = "admin_session";
-const MAX_ADMIN_BODY_BYTES = 16 * 1024;
+const MAX_BODY_BYTES = 16 * 1024;
 
 function sha256(value) {
   return crypto.createHash("sha256").update(String(value), "utf8").digest();
@@ -67,14 +33,20 @@ function createSessionToken(adminParol) {
 }
 
 function parseCookies(req) {
-  const header = req.headers.cookie || "";
+  const header = req.headers?.cookie || "";
   const cookies = {};
   for (const part of header.split(";")) {
     const idx = part.indexOf("=");
     if (idx === -1) continue;
     const key = part.slice(0, idx).trim();
     const val = part.slice(idx + 1).trim();
-    if (key) cookies[key] = decodeURIComponent(val);
+    if (key) {
+      try {
+        cookies[key] = decodeURIComponent(val);
+      } catch {
+        cookies[key] = val;
+      }
+    }
   }
   return cookies;
 }
@@ -83,15 +55,13 @@ function isAdminAuthenticated(req) {
   const adminParol = process.env.ADMIN_PAROL || "";
   if (!adminParol) return { ok: false, missingEnv: true };
 
-  // 1. Cookie sessiya tekshiruvi
   const cookies = parseCookies(req);
   const sessionToken = cookies[ADMIN_COOKIE_NAME];
   if (sessionToken && safeEqualText(sessionToken, createSessionToken(adminParol))) {
     return { ok: true };
   }
 
-  // 2. HTTP Basic Auth tekshiruvi
-  const authHeader = req.headers.authorization || "";
+  const authHeader = req.headers?.authorization || "";
   if (authHeader.startsWith("Basic ")) {
     try {
       const decoded = Buffer.from(authHeader.slice(6).trim(), "base64").toString("utf8");
@@ -111,32 +81,104 @@ function isAdminAuthenticated(req) {
   return { ok: false, missingEnv: false };
 }
 
-function requireAdminAuth(req, res, isApi) {
-  const auth = isAdminAuthenticated(req);
-  if (auth.ok) return true;
-
-  if (auth.missingEnv) {
-    if (isApi) {
-      res.status(500).json({ ok: false, error: "ADMIN_PAROL .env faylida o'rnatilmagan." });
-    } else {
-      res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
-      res.end("ADMIN_PAROL .env faylida o'rnatilmagan.");
-    }
-    return false;
+function sendJson(res, statusCode, payload) {
+  if (typeof res.status === "function" && typeof res.json === "function") {
+    return res.status(statusCode).json(payload);
   }
+  res.writeHead(statusCode, { "Content-Type": "application/json; charset=utf-8" });
+  res.end(JSON.stringify(payload));
+}
 
-  if (isApi) {
-    res.setHeader("WWW-Authenticate", 'Basic realm="Balans Plus Admin", charset="UTF-8"');
-    res.status(401).json({ ok: false, error: "Kirish uchun login va parol talab qilinadi." });
-    return false;
-  }
+function sendText(res, statusCode, text) {
+  res.writeHead(statusCode, { "Content-Type": "text/plain; charset=utf-8" });
+  res.end(text);
+}
 
-  res.writeHead(200, {
+function sendHtml(res, statusCode, html) {
+  res.writeHead(statusCode, {
     "Content-Type": "text/html; charset=utf-8",
     "Cache-Control": "no-store",
   });
-  res.end(ADMIN_LOGIN_HTML);
-  return false;
+  res.end(html);
+}
+
+async function readJsonBody(req) {
+  if (req.body && typeof req.body === "object") {
+    return req.body;
+  }
+  if (typeof req.body === "string") {
+    return JSON.parse(req.body);
+  }
+
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+
+    req.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        reject(new Error("BODY_TOO_LARGE"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on("end", () => {
+      try {
+        const raw = Buffer.concat(chunks).toString("utf8").trim();
+        resolve(raw ? JSON.parse(raw) : {});
+      } catch {
+        reject(new Error("INVALID_JSON"));
+      }
+    });
+
+    req.on("error", (err) => reject(err));
+  });
+}
+
+function escapeCsvCell(value) {
+  const str = String(value ?? "");
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+function buildArizalarCsv(rows) {
+  const headers = ["ID", "Ism", "Telefon", "Xizmat", "Izoh", "Holat", "Yaratilgan"];
+  const lines = [headers.join(",")];
+
+  for (const row of rows) {
+    lines.push(
+      [
+        row.id,
+        row.ism,
+        row.telefon,
+        row.xizmat,
+        row.izoh,
+        row.holat,
+        row.yaratilgan,
+      ]
+        .map(escapeCsvCell)
+        .join(",")
+    );
+  }
+
+  return "\uFEFF" + lines.join("\r\n");
+}
+
+function buildCookieHeader(req, value, maxAgeSeconds = null) {
+  const isHttps = req.headers?.["x-forwarded-proto"] === "https";
+  const parts = [
+    `${ADMIN_COOKIE_NAME}=${encodeURIComponent(value)}`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Lax",
+  ];
+  if (isHttps) parts.push("Secure");
+  if (maxAgeSeconds !== null) parts.push(`Max-Age=${maxAgeSeconds}`);
+  return parts.join("; ");
 }
 
 const ADMIN_LOGIN_HTML = `<!DOCTYPE html>
@@ -228,7 +270,7 @@ const ADMIN_LOGIN_HTML = `<!DOCTYPE html>
           errEl.textContent = data.error || "Login yoki parol noto'g'ri.";
           return;
         }
-        window.location.reload();
+        window.location.href = "/admin";
       } catch {
         errEl.textContent = "Server bilan bog'lanishda xatolik.";
       }
@@ -237,130 +279,84 @@ const ADMIN_LOGIN_HTML = `<!DOCTYPE html>
 </body>
 </html>`;
 
-function readJsonBody(req) {
-  return new Promise((resolve, reject) => {
-    let size = 0;
-    const chunks = [];
-
-    req.on("data", (chunk) => {
-      size += chunk.length;
-      if (size > MAX_ADMIN_BODY_BYTES) {
-        reject(new Error("BODY_TOO_LARGE"));
-        req.destroy();
-        return;
-      }
-      chunks.push(chunk);
-    });
-
-    req.on("end", () => {
-      try {
-        const raw = Buffer.concat(chunks).toString("utf8").trim();
-        resolve(raw ? JSON.parse(raw) : {});
-      } catch {
-        reject(new Error("INVALID_JSON"));
-      }
-    });
-
-    req.on("error", (err) => reject(err));
-  });
-}
-
-function escapeCsvCell(value) {
-  const str = String(value ?? "");
-  if (/[",\r\n]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
-}
-
-function buildArizalarCsv(rows) {
-  const headers = ["ID", "Ism", "Telefon", "Xizmat", "Izoh", "Holat", "Yaratilgan"];
-  const lines = [headers.join(",")];
-
-  for (const row of rows) {
-    lines.push(
-      [
-        row.id,
-        row.ism,
-        row.telefon,
-        row.xizmat,
-        row.izoh,
-        row.holat,
-        row.yaratilgan,
-      ]
-        .map(escapeCsvCell)
-        .join(",")
-    );
-  }
-
-  // UTF-8 BOM Excel'da o'zbekcha harflar to'g'ri ochilishi uchun
-  return "\uFEFF" + lines.join("\r\n");
-}
-
-function attachResHelpers(res) {
-  res.status = function (code) {
-    res.statusCode = code;
-    return res;
-  };
-  res.json = function (data) {
-    if (!res.headersSent) {
-      res.setHeader("Content-Type", "application/json; charset=utf-8");
-    }
-    res.end(JSON.stringify(data));
-    return res;
-  };
-  return res;
-}
-
-async function handleAdminApi(req, res, parsedUrl) {
-  attachResHelpers(res);
+export default async function handler(req, res) {
+  const parsedUrl = new URL(req.url || "/", `http://${req.headers?.host || "localhost"}`);
   const pathname = parsedUrl.pathname;
+
+  // GET /admin, /admin/, /admin.html
+  if (
+    req.method === "GET" &&
+    (pathname === "/admin" || pathname === "/admin/" || pathname === "/admin.html")
+  ) {
+    const auth = isAdminAuthenticated(req);
+    if (auth.missingEnv) {
+      return sendText(res, 500, "ADMIN_PAROL muhit o'zgaruvchisi o'rnatilmagan.");
+    }
+    if (!auth.ok) {
+      return sendHtml(res, 200, ADMIN_LOGIN_HTML);
+    }
+
+    try {
+      const html = fs.readFileSync(ADMIN_HTML_PATH, "utf8");
+      return sendHtml(res, 200, html);
+    } catch {
+      return sendText(res, 500, "admin.html o'qishda xatolik.");
+    }
+  }
 
   // POST /api/admin/login
   if (req.method === "POST" && pathname === "/api/admin/login") {
     const adminParol = process.env.ADMIN_PAROL || "";
     if (!adminParol) {
-      return res.status(500).json({ ok: false, error: "ADMIN_PAROL .env faylida o'rnatilmagan." });
+      return sendJson(res, 500, {
+        ok: false,
+        error: "ADMIN_PAROL muhit o'zgaruvchisi o'rnatilmagan.",
+      });
     }
+
     let body;
     try {
       body = await readJsonBody(req);
     } catch {
-      return res.status(400).json({ ok: false, error: "Noto'g'ri JSON formati." });
+      return sendJson(res, 400, { ok: false, error: "Noto'g'ri JSON formati." });
     }
+
     const login = typeof body?.login === "string" ? body.login.trim() : "";
     const parol = typeof body?.parol === "string" ? body.parol : "";
     if (!safeEqualText(login, ADMIN_USER) || !safeEqualText(parol, adminParol)) {
-      return res.status(401).json({ ok: false, error: "Login yoki parol noto'g'ri." });
+      return sendJson(res, 401, { ok: false, error: "Login yoki parol noto'g'ri." });
     }
+
     const token = createSessionToken(adminParol);
-    res.setHeader(
-      "Set-Cookie",
-      `${ADMIN_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax`
-    );
-    return res.status(200).json({ ok: true });
+    res.setHeader("Set-Cookie", buildCookieHeader(req, token));
+    return sendJson(res, 200, { ok: true });
   }
 
   // POST /api/admin/logout
   if (req.method === "POST" && pathname === "/api/admin/logout") {
-    res.setHeader(
-      "Set-Cookie",
-      `${ADMIN_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`
-    );
-    return res.status(200).json({ ok: true });
+    res.setHeader("Set-Cookie", buildCookieHeader(req, "", 0));
+    return sendJson(res, 200, { ok: true });
   }
 
-  if (!requireAdminAuth(req, res, true)) {
-    return;
+  // Barcha boshqa /api/admin/* yo'llari autentifikatsiya talab qiladi
+  const auth = isAdminAuthenticated(req);
+  if (auth.missingEnv) {
+    return sendJson(res, 500, {
+      ok: false,
+      error: "ADMIN_PAROL muhit o'zgaruvchisi o'rnatilmagan.",
+    });
+  }
+  if (!auth.ok) {
+    res.setHeader("WWW-Authenticate", 'Basic realm="Balans Plus Admin", charset="UTF-8"');
+    return sendJson(res, 401, { ok: false, error: "Kirish uchun login va parol talab qilinadi." });
   }
 
   // GET /api/admin/arizalar
   if (req.method === "GET" && pathname === "/api/admin/arizalar") {
     const q = parsedUrl.searchParams.get("q") || "";
     const holat = parsedUrl.searchParams.get("holat") || "";
-    const arizalar = olArizalar({ q, holat });
-    const hisob = olHolatHisobi();
-    return res.status(200).json({ ok: true, arizalar, hisob });
+    const [arizalar, hisob] = await Promise.all([olArizalar({ q, holat }), olHolatHisobi()]);
+    return sendJson(res, 200, { ok: true, arizalar, hisob });
   }
 
   // GET /api/admin/csv yoki /api/admin/arizalar/csv
@@ -370,7 +366,7 @@ async function handleAdminApi(req, res, parsedUrl) {
   ) {
     const q = parsedUrl.searchParams.get("q") || "";
     const holat = parsedUrl.searchParams.get("holat") || "";
-    const arizalar = olArizalar({ q, holat });
+    const arizalar = await olArizalar({ q, holat });
     const csv = buildArizalarCsv(arizalar);
 
     res.writeHead(200, {
@@ -391,105 +387,38 @@ async function handleAdminApi(req, res, parsedUrl) {
       body = await readJsonBody(req);
     } catch (err) {
       if (err.message === "BODY_TOO_LARGE") {
-        return res.status(413).json({ ok: false, error: "So'rov hajmi juda katta." });
+        return sendJson(res, 413, { ok: false, error: "So'rov hajmi juda katta." });
       }
-      return res.status(400).json({ ok: false, error: "Noto'g'ri JSON formati." });
+      return sendJson(res, 400, { ok: false, error: "Noto'g'ri JSON formati." });
     }
 
     const holat = typeof body?.holat === "string" ? body.holat.trim() : "";
     if (!ALLOWED_HOLATLAR.includes(holat)) {
-      return res.status(400).json({
+      return sendJson(res, 400, {
         ok: false,
         error: "Noto'g'ri holat. Ruxsat etilgan: yangi, jarayonda, mijoz, rad.",
       });
     }
 
-    const updated = yangilaArizaHolati(id, holat);
+    const updated = await yangilaArizaHolati(id, holat);
     if (!updated) {
-      return res.status(404).json({ ok: false, error: "Ariza topilmadi." });
+      return sendJson(res, 404, { ok: false, error: "Ariza topilmadi." });
     }
 
-    return res.status(200).json({ ok: true, id, holat, hisob: olHolatHisobi() });
+    return sendJson(res, 200, { ok: true, id, holat, hisob: await olHolatHisobi() });
   }
 
   // DELETE /api/admin/arizalar/:id
   const deleteMatch = pathname.match(/^\/api\/admin\/arizalar\/(\d+)$/);
   if (req.method === "DELETE" && deleteMatch) {
     const id = Number(deleteMatch[1]);
-    const deleted = ochirAriza(id);
+    const deleted = await ochirAriza(id);
     if (!deleted) {
-      return res.status(404).json({ ok: false, error: "Ariza topilmadi." });
+      return sendJson(res, 404, { ok: false, error: "Ariza topilmadi." });
     }
 
-    return res.status(200).json({ ok: true, id, hisob: olHolatHisobi() });
+    return sendJson(res, 200, { ok: true, id, hisob: await olHolatHisobi() });
   }
 
-  return res.status(404).json({ ok: false, error: "API yo'li topilmadi." });
+  return sendJson(res, 404, { ok: false, error: "API yo'li topilmadi." });
 }
-
-const server = http.createServer(async (req, res) => {
-  const parsedUrl = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
-  const urlPath = parsedUrl.pathname;
-
-  if (urlPath === "/api/ariza") {
-    attachResHelpers(res);
-    try {
-      await arizaHandler(req, res);
-    } catch {
-      if (!res.headersSent) {
-        res.status(500).json({ ok: false, error: "Ichki server xatosi." });
-      }
-    }
-    return;
-  }
-
-  if (urlPath.startsWith("/api/admin")) {
-    try {
-      await handleAdminApi(req, res, parsedUrl);
-    } catch {
-      if (!res.headersSent) {
-        attachResHelpers(res).status(500).json({ ok: false, error: "Ichki server xatosi." });
-      }
-    }
-    return;
-  }
-
-  if (req.method === "GET" && (urlPath === "/admin" || urlPath === "/admin/")) {
-    if (!requireAdminAuth(req, res, false)) {
-      return;
-    }
-    fs.readFile(ADMIN_PATH, "utf8", (err, html) => {
-      if (err) {
-        res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
-        res.end("admin.html o'qishda xatolik.");
-        return;
-      }
-      res.writeHead(200, {
-        "Content-Type": "text/html; charset=utf-8",
-        "Cache-Control": "no-store",
-      });
-      res.end(html);
-    });
-    return;
-  }
-
-  if (req.method === "GET" && (urlPath === "/" || urlPath === "/index.html")) {
-    fs.readFile(INDEX_PATH, "utf8", (err, html) => {
-      if (err) {
-        res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
-        res.end("index.html o'qishda xatolik.");
-        return;
-      }
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(html);
-    });
-    return;
-  }
-
-  res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
-  res.end("Sahifa topilmadi.");
-});
-
-server.listen(PORT, "127.0.0.1", () => {
-  console.log(`Server ishga tushdi: http://localhost:${PORT}`);
-});

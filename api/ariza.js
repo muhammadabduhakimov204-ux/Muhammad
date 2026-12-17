@@ -127,7 +127,7 @@ export default async function handler(req, res) {
 
   let arizaId;
   try {
-    arizaId = saqlaAriza({ ism, telefon, xizmat, izoh });
+    arizaId = await saqlaAriza({ ism, telefon, xizmat, izoh });
   } catch (err) {
     console.error("Bazaga yozishda xatolik:", err);
     return sendJson(res, 500, {
