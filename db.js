@@ -89,6 +89,12 @@ async function updateBlobStore(mutator) {
 let sqliteCtxPromise = null;
 
 async function getSqliteContext() {
+  if (process.env.VERCEL) {
+    // Vercel'da fayl tizimi faqat o'qish uchun, shuning uchun SQLite ishlamaydi.
+    throw new Error(
+      "Vercel Blob ulanmagan: BLOB_STORE_ID yoki BLOB_READ_WRITE_TOKEN topilmadi. Blob store'ni ulab, loyihani qayta deploy qiling."
+    );
+  }
   if (!sqliteCtxPromise) {
     sqliteCtxPromise = (async () => {
       const { DatabaseSync } = await import("node:sqlite");
